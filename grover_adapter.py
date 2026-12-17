@@ -1,16 +1,17 @@
-import os
+import sys
 from argparse import Namespace
-import os 
 import torch
 import torch.nn as nn
 import math
 import torch.nn.functional as F
-os.chdir("/home/mabarr/TCruzi_pipeline/external/grover/")
+GROVER_PATH = "/home/mabarr/TCruzi_pipeline/external/grover/"
+sys.path.insert(0, GROVER_PATH)
 from torch.utils.data import DataLoader
 from grover.data import MolCollator
 from grover.data import MoleculeDataset
 from grover.model.models import GroverFinetuneTask
 from grover.util.utils import get_data_from_smiles, load_args, load_scalars, get_model_args
+import os
 os.chdir("/home/mabarr/TCruzi_pipeline/")
 from tqdm import tqdm
 import copy
@@ -117,6 +118,78 @@ def model_data_preparation(current_args, checkpoint_path, smiles):
     model.load_state_dict(model_state_dict)
 
     return model, data_loader
+
+def data_preparation(current_args, smiles):
+
+    test_data = get_data_from_smiles(smiles=smiles, 
+                                     skip_invalid_smiles=False, 
+                                     args = current_args)
+
+    test_data = MoleculeDataset(test_data)
+
+    ## Dataloader
+    mol_collator = MolCollator(shared_dict={}, args=current_args)
+    data_loader = DataLoader(test_data,
+                             batch_size=current_args.batch_size,
+                             shuffle=False,
+                             num_workers=0,
+                             collate_fn=mol_collator)
+
+    return data_loader
+
+def model_preparation(current_args, checkpoint_path):
+    use_cuda = bool(getattr(current_args, "cuda", False))
+    if use_cuda and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA was requested, but PyTorch cannot see a CUDA device. "
+            "Run in a GPU allocation or select --device cpu."
+        )
+    device = torch.device("cuda" if use_cuda else "cpu")
+
+    scaler, features_scaler = load_scalars(checkpoint_path)
+    train_args = load_args(checkpoint_path)
+
+    for key, value in vars(train_args).items():
+        if not hasattr(current_args, key):
+            setattr(current_args, key, value)
+
+    state = torch.load(checkpoint_path, map_location=lambda storage, loc: storage, weights_only=False)
+
+    args, loaded_state_dict = state['args'], state['state_dict']
+
+    model_related_args = get_model_args()
+
+    if current_args is not None:
+        for key, value in vars(args).items():
+            if key in model_related_args:
+                setattr(current_args, key, value)
+
+    # Device placement follows the current run rather than the checkpoint's training args.
+    current_args.cuda = use_cuda
+    model = GroverFinetuneTask(current_args)
+
+    model_state_dict = model.state_dict()
+
+    # Skip missing parameters and parameters of mismatched size
+    pretrained_state_dict = {}
+    for param_name in loaded_state_dict.keys():
+        new_param_name = param_name
+        if new_param_name not in model_state_dict:
+            debug(f'Pretrained parameter "{param_name}" cannot be found in model parameters.')
+        elif model_state_dict[new_param_name].shape != loaded_state_dict[param_name].shape:
+            debug(f'Pretrained parameter "{param_name}" '
+                    f'of shape {loaded_state_dict[param_name].shape} does not match corresponding '
+                    f'model parameter of shape {model_state_dict[new_param_name].shape}.')
+        else:
+            debug(f'Loading pretrained parameter "{param_name}".')
+            pretrained_state_dict[new_param_name] = loaded_state_dict[param_name]
+    # Load pretrained weights
+    model_state_dict.update(pretrained_state_dict)
+    model.load_state_dict(model_state_dict)
+
+    model.to(device)
+    print(f"GROVER model device: {next(model.parameters()).device}", flush=True)
+    return model
 
 
 def grover_to_pyg(b2a, b2revb):
@@ -601,36 +674,36 @@ class GROVERExplanation:
             if active
         ]
 
+        indices = torch.argsort(
+            score,
+            descending=False,
+        )
+
         if top_k is not None:
-            top_k = min(top_k, score.numel())
+            indices = indices[:top_k]
 
-            values, indices = torch.topk(
-                score,
-                top_k,
-            )
+        score = score[indices]
 
-            score = values
-            feat_labels = [
-                feat_labels[i]
-                for i in indices.cpu().tolist()
-            ]
+        feat_labels = [
+            feat_labels[i]
+            for i in indices.cpu().tolist()
+        ]
 
         score = score.detach().cpu().numpy()
 
-        plt.figure(figsize=(10, 6))
+        plt.figure(figsize=(8, 10))
 
-        plt.bar(
+        plt.barh(
             range(len(score)),
             score,
         )
 
-        plt.xticks(
+        plt.yticks(
             range(len(score)),
             feat_labels,
-            rotation=90,
         )
 
-        plt.ylabel("Feature importance")
+        plt.xlabel("Feature importance")
         plt.tight_layout()
 
         if path is not None:
@@ -1018,27 +1091,13 @@ class GROVERExplainer:
         self.hard_edge_mask = None
 
     def _get_grover_edge_mask(self):
-        """
-        Add GROVER's padding entry at index 0.
-
-        self.edge_mask contains only real directed edges.
-        GROVER expects:
-            index 0 -> padding
-            index 1..E -> real directed edges
-        """
-
         if self.edge_mask is None:
             return None
 
-        edge_mask = self.edge_mask.sigmoid()
-
-        padding = torch.zeros(
-            1,
-            device=self.edge_mask.device,
-            dtype=self.edge_mask.dtype,
-        )
-
-        return torch.cat([padding, edge_mask], dim=0)
+        scores = self.edge_mask.sigmoid()
+        scores = 0.5 * (scores + scores[self.reverse_edge_indices])
+        
+        return torch.cat((scores.new_ones(1), scores))
 
     def _get_grover_node_mask(self):
         """
@@ -1069,13 +1128,7 @@ class GROVERExplainer:
         return torch.cat([padding, node_mask], dim=0)
 
     def _prediction_loss(self, prediction, target):
-        """
-        Match the masked prediction to the original sigmoid probability.
-        """
-
-        prediction = prediction.view_as(target)
-
-        return F.mse_loss(prediction, target)
+        return F.binary_cross_entropy(prediction.view_as(target), target)
 
     def _loss(self, prediction, target):
         """
@@ -1146,6 +1199,8 @@ class GROVERExplainer:
             a2a,
         ) = graph
 
+        self.reverse_edge_indices = b2revb[1:] - 1
+
         device = f_atoms.device
 
         # GROVER contains one padding atom and one padding bond.
@@ -1175,7 +1230,7 @@ class GROVERExplainer:
         with torch.no_grad():
             original_prediction = self.model(graph, features_batch)
 
-        target = original_prediction.detach()
+        target = (original_prediction >= 0.5).to(original_prediction.dtype)
 
         # Training
         for epoch in tqdm(range(self.epochs)):
@@ -1192,9 +1247,15 @@ class GROVERExplainer:
             else:
                 masked_f_atoms = f_atoms
 
+            masked_f_bonds = f_bonds
+            if self.node_mask_type == "common_attributes" and grover_node_mask is not None:
+                atom_part = f_bonds[:, :num_features]
+                bond_part = f_bonds[:, num_features:]
+                masked_f_bonds = torch.cat((atom_part * grover_node_mask, bond_part), dim=1)
+
             masked_graph = (
                 masked_f_atoms,
-                f_bonds,
+                masked_f_bonds,
                 a2b,
                 b2a,
                 b2revb,
@@ -1270,6 +1331,22 @@ class GROVERExplainer:
         return mask
 
     def forward(self, graph, features_batch):
+        device = next(self.model.parameters()).device
+        f_atoms, f_bonds, a2b, b2a, b2revb, a_scope, b_scope, a2a = graph
+
+        # Scopes describe molecule boundaries for GROVER's readout.
+        graph = (
+            f_atoms.to(device),
+            f_bonds.to(device),
+            a2b.to(device),
+            b2a.to(device),
+            b2revb.to(device),
+            a_scope,
+            b_scope,
+            a2a.to(device) if a2a is not None else None,
+        )
+        if torch.is_tensor(features_batch):
+            features_batch = features_batch.to(device)
 
         self._train(graph, features_batch)
 
